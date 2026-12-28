@@ -34,5 +34,10 @@ SELECT (SELECT count(*) FROM workspaces) - 1 AS workspaces_extras,
        (SELECT count(*) FROM rbac_users)      AS rbac_users,
        (SELECT count(*) FROM licenses)        AS licenses;
 
+\echo '== dados em colunas Enterprise de tabelas comuns (o APIP as ignora; em free mode, zero)'
+SELECT (SELECT count(*) FROM consumers WHERE type <> 0)                  AS consumers_nao_proxy,
+       (SELECT count(*) FROM plugins WHERE ordering IS NOT NULL)         AS plugins_com_ordering,
+       (SELECT count(*) FROM plugins WHERE consumer_group_id IS NOT NULL) AS plugins_de_consumer_group;
+
 \echo '== timeout de statement configurado no servidor (0 = sem limite)'
 SHOW statement_timeout;

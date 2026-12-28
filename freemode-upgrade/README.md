@@ -150,6 +150,10 @@ O que olhar no resultado:
   plugins Enterprise, então a lista costuma ser só de plugins OSS.
 - **Entidades Enterprise** (workspaces extras, consumer groups, RBAC, licenças). Em free mode,
   tudo zero.
+- **Dados em colunas Enterprise de tabelas comuns**: consumers que não são de proxy
+  (`consumers.type` diferente de `0`), plugins com ordem dinâmica (`plugins.ordering`) ou
+  ligados a consumer group (`plugins.consumer_group_id`). O APIP ignora essas colunas (veja
+  [O que fica no banco](#o-que-fica-no-banco)). Em free mode, também zero.
 - **`statement_timeout`** do servidor. No RDS ele vem do parameter group, e um valor baixo
   derruba uma migration longa independentemente das opções do `kong`.
 
@@ -245,8 +249,13 @@ As duas são inofensivas: a `014` acrescenta a coluna `services.enabled` se ela 
 `015` cria a tabela `vaults_beta`, sem dados. Nenhuma toca os tokens. Um `kong migrations
 bootstrap` aqui responderia `Database already bootstrapped`, e é seguro.
 
-É só isso que o downgrade de edição faz no banco. As tabelas Enterprise ficam lá, sem uso (veja
-[O que fica no banco](#o-que-fica-no-banco)).
+É só isso que o downgrade de edição faz no banco: nada é removido. As tabelas Enterprise, as
+colunas Enterprise acrescentadas a tabelas comuns e os registros de migrations Enterprise ficam
+lá, sem uso (veja [O que fica no banco](#o-que-fica-no-banco)). É esse reaproveitamento que
+preserva os tokens: eles nunca saem da tabela `oauth2_tokens`.
+
+Um dump e restauração da configuração com o decK, no lugar deste passo, daria um banco limpo,
+mas sem nenhum token (veja [Alternativas](#alternativas-recriar-o-banco-com-o-deck)).
 
 ## Etapa 6: APIP no ar (green) e teste dos tokens
 
@@ -385,25 +394,75 @@ essas hipóteses.
 
 ## O que fica no banco
 
+Para ver o que sobra, compare o banco migrado com um criado do zero pelo APIP:
+
 ```sh
-docker compose exec -T kong-db psql -U kong -d kong_novo -tAc \
-  "select count(*) from information_schema.tables where table_schema='public'"
-docker compose exec -T kong-db psql -U kong -d kong_novo -tAc \
-  "select count(*) from schema_meta where subsystem like 'enterprise%'"
+docker compose exec -T kong-db createdb -U kong kong_limpo
+docker compose run --rm -e KONG_PG_DATABASE=kong_limpo apip-cli kong migrations bootstrap
+
+sql() { docker compose exec -T kong-db psql -U kong -d "$1" -tAc "$2"; }
+
+# tabelas: as que só existem no banco migrado
+diff <(sql kong_novo "select table_name from information_schema.tables
+                      where table_schema = 'public'" | sort) \
+     <(sql kong_limpo "select table_name from information_schema.tables
+                       where table_schema = 'public'" | sort) | grep '^[<>]'
+
+# colunas: só nas tabelas que os dois bancos têm
+comuns=$(sql kong_limpo "select string_agg(quote_literal(table_name), ',')
+                         from information_schema.tables where table_schema = 'public'")
+colunas() {
+  sql "$1" "select table_name || '.' || column_name || ' ' || data_type
+            from information_schema.columns
+            where table_schema = 'public' and table_name in ($comuns)" | sort
+}
+diff <(colunas kong_novo) <(colunas kong_limpo) | grep '^[<>]'
 ```
 
-O banco migrado fica com **91 tabelas** e **11 subsistemas `enterprise*`** em `schema_meta`,
-contra **35 tabelas** de um banco criado do zero pelo APIP. A diferença são tabelas Enterprise
-que o APIP nunca lê nem limpa: `rbac_*`, `workspace_entities`, `workspace_entity_counters`,
-`licenses`, `audit_*`, `consumer_group_*`, `vitals_*` e outras.
+O que aparece, medido neste laboratório:
+
+**Tabelas.** O banco migrado tem **91 tabelas**, contra **35** do banco limpo. As 35 do limpo
+existem no migrado; as outras 56 são Enterprise e o APIP nunca as lê nem limpa: `rbac_*`,
+`workspace_entities`, `workspace_entity_counters`, `licenses`, `license_data`, `audit_*`,
+`consumer_group_*`, `vitals_*`, `keyring_*`, `developers`, `admins` e outras. A `vaults_beta`,
+criada pela migration `015` do APIP, também é sobra.
 
 Atenção a uma exceção que confunde: a tabela `workspaces` **não** é vestígio Enterprise. Ela
 existe também no schema do Kong OSS, com uma linha (o workspace `default`).
 
-Essas tabelas não atrapalham o funcionamento, mas o banco deixa de ser idêntico a uma instalação
-OSS nova. Apagá-las à mão (`DROP TABLE`) não é recomendado: exige conhecer as dependências entre
-elas e não é suportado. Se um schema limpo for requisito, o caminho é recriar o banco (veja
-[Alternativas](#alternativas-recriar-o-banco-com-o-deck)).
+**Colunas Enterprise em tabelas comuns.** O APIP ignora todas, mas algumas guardam significado
+que se perde no downgrade:
+
+| Coluna | No Enterprise | No APIP |
+| --- | --- | --- |
+| `consumers.type` (e o índice `consumers_type_idx`) | separa consumers de proxy (`0`) de developers do Dev Portal e admins do Kong Manager | ignorada: todo consumer vira consumer de proxy |
+| `consumers.username_lower` | busca de username sem diferenciar maiúsculas | ignorada; consumers novos ficam com ela nula |
+| `plugins.ordering` | ordem dinâmica de execução dos plugins | ignorada: vale a ordem padrão, por prioridade |
+| `plugins.consumer_group_id` | plugin aplicado a um consumer group | ignorada |
+| `parameters.updated_at` | data de atualização | ignorada |
+
+Em free mode as três que importam costumam estar vazias, porque Dev Portal, Kong Manager com
+RBAC, ordem dinâmica e consumer groups são recursos licenciados. As
+[pré-checagens](#etapa-2-pré-checagens-e-backup) confirmam isso no banco de produção. Se alguma
+vier preenchida, o comportamento muda depois da virada.
+
+**Uma coluna com tipo diferente.** No banco limpo, `clustering_sync_version.version` é `bigint`;
+no migrado, continua `integer`. A migration do APIP que faz essa troca se chama
+`025_390_to_3100`, o mesmo nome de uma migration que o Enterprise 3.9 já tinha aplicado, e por
+isso o APIP a considera executada. A tabela só é usada pela sincronização incremental do modo
+híbrido. Em modo tradicional, como neste roteiro, fica vazia e a diferença não tem efeito.
+
+**O registro de migrations.** O `schema_meta` guarda 26 subsistemas que o APIP não tem, 11 deles
+`enterprise*`. E o subsistema `core` registra as migrations do Enterprise e do OSS para as
+mesmas transições, com nomes diferentes: `014_230_to_260`, `015_260_to_270` e `016_270_to_280`
+de um lado, `014_230_to_270` e `015_270_to_280` do outro.
+
+Nada disso atrapalha o funcionamento: a configuração e os tokens se comportam no APIP como no
+3.4, que é o que o teste da etapa 6 verifica. Mas o banco deixa de ser idêntico a uma instalação
+OSS nova, e upgrades futuros do APIP vão rodar sobre esse schema misto. Apagar as sobras à mão
+(`DROP TABLE`, `DROP COLUMN`) não é recomendado: exige conhecer as dependências entre elas e não
+é suportado. Se um schema limpo for requisito, o caminho é recriar o banco (veja
+[Alternativas](#alternativas-recriar-o-banco-com-o-deck)), ao custo dos tokens.
 
 Nada disso é suportado pela Kong: a documentação dela cobre upgrades dentro da mesma edição, não
 Enterprise → OSS. O que sustenta o caminho é o teste: configuração e tokens funcionando no APIP,
