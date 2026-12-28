@@ -1,5 +1,7 @@
 # artefatos gerados pelo roteiro (os token-*.json sao tokens validos: nunca versionar)
 kong.yaml
 kong-oss.yaml
+kong-ids.yaml
+kong-oss-ids.yaml
 token-*.json
 kong-oss-tagged.yaml

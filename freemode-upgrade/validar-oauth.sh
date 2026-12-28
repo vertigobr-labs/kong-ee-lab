@@ -2,8 +2,13 @@
 #
 # Valida os tokens OAuth do roteiro contra um dos lados da virada.
 #
-# Uso: ./validar-oauth.sh blue    # Kong EE 3.4, banco original (portas 8000/8443)
-#      ./validar-oauth.sh green   # VeeCode APIP, banco copiado  (portas 9000/9443)
+# Uso: ./validar-oauth.sh blue                # Kong EE 3.4, banco original (8000/8443)
+#      ./validar-oauth.sh green               # VeeCode APIP, banco novo    (9000/9443)
+#      ./validar-oauth.sh green sincronizado  # green, depois de uma sincronizacao final
+#                                             # dos tokens com o copiar-tokens.sh
+#
+# Com "sincronizado", o green deve se comportar como o blue: o token emitido no
+# intervalo vale e o revogado nao.
 #
 # Requer: curl, jq, e os arquivos token-*.json gerados no README.
 #
@@ -21,7 +26,8 @@
 #
 set -uo pipefail
 
-LADO="${1:?uso: $0 blue|green}"
+LADO="${1:?uso: $0 blue|green [sincronizado]}"
+MODO="${2:-}"
 ROTA=/cep/20020080/json
 
 case "$LADO" in
@@ -29,6 +35,11 @@ case "$LADO" in
   green) HTTP=localhost:9000; HTTPS=localhost:9443; ESPERA_REVOGADO=200; ESPERA_INTERVALO=401 ;;
   *) echo "lado invalido: $LADO (use blue ou green)" >&2; exit 2 ;;
 esac
+if [ "$MODO" = sincronizado ]; then
+  ESPERA_REVOGADO=401; ESPERA_INTERVALO=200
+elif [ -n "$MODO" ]; then
+  echo "modo invalido: $MODO (use sincronizado ou nada)" >&2; exit 2
+fi
 
 falhas=0
 
@@ -62,10 +73,14 @@ if [ "$LADO" = green ] && [ -f token-pw-green.json ]; then
   PW_DESC="password, par renovado no green"
 fi
 confere "$PW_DESC" 200 "$(status_com "$(token_de $PW)")"
-confere "revogado no 3.4 depois da copia" "$ESPERA_REVOGADO" \
-  "$(status_com "$(token_de token-revogado.json)")"
-confere "emitido no 3.4 depois da copia" "$ESPERA_INTERVALO" \
-  "$(status_com "$(token_de token-intervalo.json)")"
+if [ -f token-intervalo.json ]; then
+  confere "revogado no 3.4 depois da copia" "$ESPERA_REVOGADO" \
+    "$(status_com "$(token_de token-revogado.json)")"
+  confere "emitido no 3.4 depois da copia" "$ESPERA_INTERVALO" \
+    "$(status_com "$(token_de token-intervalo.json)")"
+else
+  echo "--    tokens do intervalo ainda nao criados: testes pulados"
+fi
 
 novo=$(curl -sk "https://$HTTPS/cep/oauth2/token" -d grant_type=client_credentials \
   -d client_id=cliente123 -d client_secret=segredo456 | jq -r '.access_token // empty')

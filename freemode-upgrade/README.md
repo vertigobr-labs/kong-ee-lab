@@ -16,6 +16,12 @@ APIP assume esse banco e aplica o pouco que falta do lado OSS.
 Tudo acontece sobre uma **cópia** do banco, com os dois gateways lado a lado (blue-green). O
 3.4 e o banco original não são tocados, e o rollback é só voltar o tráfego.
 
+O banco reaproveitado funciona, mas fica com tabelas e colunas Enterprise sem uso. Quem precisa
+de um schema idêntico ao de uma instalação OSS nova tem uma
+[variante](#variante-banco-limpo-com-os-tokens-copiados-por-sql): banco criado pelo APIP,
+configuração restaurada pelo decK e tokens copiados por SQL. As duas foram testadas com 5 milhões
+de tokens.
+
 - [Contexto](#contexto)
 - [Pré-requisitos](#pré-requisitos)
 - [Etapa 1: Kong EE 3.4 em free mode (blue)](#etapa-1-kong-ee-34-em-free-mode-blue)
@@ -28,7 +34,12 @@ Tudo acontece sobre uma **cópia** do banco, com os dois gateways lado a lado (b
 - [Volume e tempo](#volume-e-tempo)
 - [O que fica no banco](#o-que-fica-no-banco)
 - [Por que passar pelo 3.9](#por-que-passar-pelo-39)
-- [Alternativas: recriar o banco com o decK](#alternativas-recriar-o-banco-com-o-deck)
+- [Variante: banco limpo, com os tokens copiados por SQL](#variante-banco-limpo-com-os-tokens-copiados-por-sql)
+  - [Banco novo e configuração](#banco-novo-e-configuração)
+  - [Carga dos tokens](#carga-dos-tokens)
+  - [Sincronização final: o intervalo deixa de custar tokens](#sincronização-final-o-intervalo-deixa-de-custar-tokens)
+  - [O banco ficou idêntico?](#o-banco-ficou-idêntico)
+  - [Os dois caminhos lado a lado](#os-dois-caminhos-lado-a-lado)
 - [A mesma coisa em Kubernetes](#a-mesma-coisa-em-kubernetes)
 - [Limpeza](#limpeza)
 
@@ -255,7 +266,8 @@ lá, sem uso (veja [O que fica no banco](#o-que-fica-no-banco)). É esse reaprov
 preserva os tokens: eles nunca saem da tabela `oauth2_tokens`.
 
 Um dump e restauração da configuração com o decK, no lugar deste passo, daria um banco limpo,
-mas sem nenhum token (veja [Alternativas](#alternativas-recriar-o-banco-com-o-deck)).
+mas sem nenhum token. A [variante](#variante-banco-limpo-com-os-tokens-copiados-por-sql) resolve
+isso copiando os tokens por SQL.
 
 ## Etapa 6: APIP no ar (green) e teste dos tokens
 
@@ -459,10 +471,19 @@ de um lado, `014_230_to_270` e `015_270_to_280` do outro.
 
 Nada disso atrapalha o funcionamento: a configuração e os tokens se comportam no APIP como no
 3.4, que é o que o teste da etapa 6 verifica. Mas o banco deixa de ser idêntico a uma instalação
-OSS nova, e upgrades futuros do APIP vão rodar sobre esse schema misto. Apagar as sobras à mão
-(`DROP TABLE`, `DROP COLUMN`) não é recomendado: exige conhecer as dependências entre elas e não
-é suportado. Se um schema limpo for requisito, o caminho é recriar o banco (veja
-[Alternativas](#alternativas-recriar-o-banco-com-o-deck)), ao custo dos tokens.
+OSS nova, e upgrades futuros do APIP vão rodar sobre esse schema misto. O próximo upgrade
+pode tropeçar no mesmo problema de nomes que deixou `clustering_sync_version.version` com o tipo
+errado.
+
+Apagar as sobras com um script de `DROP TABLE` e `DROP COLUMN` não resolve isso de forma
+confiável. As sobras têm dependências reais: 35 chaves estrangeiras ligam tabelas Enterprise a
+tabelas comuns, e triggers das tabelas Enterprise gravam na tabela comum `tags`. Mas o problema
+maior é o registro de migrations: para o banco ficar idêntico, o `schema_meta` teria de ser
+reescrito à mão, e é ele que decide o que os upgrades futuros executam. Um script desses também
+só vale para o par de versões e para o banco em que foi escrito.
+
+Se o schema idêntico for requisito, a [variante](#variante-banco-limpo-com-os-tokens-copiados-por-sql)
+chega lá por outro lado: monta um banco novo e traz os tokens para ele, sem apagar nada.
 
 Nada disso é suportado pela Kong: a documentação dela cobre upgrades dentro da mesma edição, não
 Enterprise → OSS. O que sustenta o caminho é o teste: configuração e tokens funcionando no APIP,
@@ -480,18 +501,45 @@ o 3.9, e o APIP, cujo core é o OSS 3.9, encontra um banco já na release dele e
 diferença de numeração entre as edições. Se algo der errado no ensaio, o banco intermediário
 ainda é um Enterprise 3.9 válido.
 
-## Alternativas: recriar o banco com o decK
+## Variante: banco limpo, com os tokens copiados por SQL
 
-Se o schema limpo importar mais do que os tokens, há o caminho de recriar: banco novo criado pelo
-APIP e a configuração restaurada com `deck gateway sync` a partir do `kong-oss.yaml` da etapa 6.
-Contra um APIP vazio:
+O caminho principal reaproveita o banco, e o banco fica com o schema misto descrito acima. Esta
+variante chega a um banco **idêntico ao de uma instalação OSS nova**, sem perder os tokens. Em
+vez de limpar o banco migrado, ela monta um banco novo e traz para ele só o que interessa:
+
+1. o APIP cria o schema, com `kong migrations bootstrap`;
+2. o decK restaura a configuração, a partir de um dump **com ids**;
+3. o `copiar-tokens.sh` copia a tabela `oauth2_tokens` por SQL.
+
+As etapas 3 a 5 do caminho principal (cópia do banco, migrations do 3.9 e downgrade) saem do
+roteiro. O 3.9 não é usado.
+
+A cópia dos tokens funciona porque a tabela `oauth2_tokens` tem exatamente as mesmas colunas no
+Kong EE 3.4 e no APIP. Duas coisas precisam bater entre os bancos:
+
+- **os ids** do service e da credencial OAuth de cada token, porque o token aponta para eles por
+  chave estrangeira. É o `--with-id` do dump que faz o banco novo nascer com os mesmos ids;
+- **o `ws_id`**, o id do workspace `default`, que é gerado na criação de cada banco e por isso
+  difere. O script troca o da origem pelo do destino durante a cópia.
+
+### Banco novo e configuração
+
+Partindo do blue no ar, como no fim da [etapa 2](#etapa-2-pré-checagens-e-backup):
 
 ```sh
-deck gateway validate kong-oss.yaml --kong-addr <admin api do APIP novo>
-deck gateway sync     kong-oss.yaml --kong-addr <admin api do APIP novo>   # Created: 6
+deck gateway dump --kong-addr http://localhost:8001 --with-id -o kong-ids.yaml
+./clean-enterprise.sh kong-ids.yaml > kong-oss-ids.yaml
+
+docker compose exec -T kong-db createdb -U kong kong_novo
+docker compose run --rm apip-cli kong migrations bootstrap
+docker compose --profile green up -d apip
+
+deck gateway validate kong-oss-ids.yaml --kong-addr http://localhost:9001
+deck gateway sync     kong-oss-ids.yaml --kong-addr http://localhost:9001   # Created: 6
 ```
 
-O `validate` do dump original, sem limpeza, falha no plugin `oauth2`:
+O `clean-enterprise.sh` tira do dump o que o OSS recusa. O `validate` do dump original, sem
+limpeza, falha no plugin `oauth2`:
 
 ```pre
 Error: validate entity 'plugins (oauth2)': HTTP status 400 (message: "3 schema violations
@@ -499,17 +547,110 @@ Error: validate entity 'plugins (oauth2)': HTTP status 400 (message: "3 schema v
 http, https; protocols.6: expected one of: grpc, grpcs, http, https)")
 ```
 
-Além desses dois, o `clean-enterprise.sh` remove `_workspace` e entidades Enterprise
-(`consumer_groups`, `rbac_*`, `licenses`), que não aparecem num dump de free mode mas apareceriam
-no de uma instalação licenciada.
+Além desses dois, o script remove `_workspace` e entidades Enterprise (`consumer_groups`,
+`rbac_*`, `licenses`), que não aparecem num dump de free mode mas apareceriam no de uma
+instalação licenciada. A lista cobre um dump de free mode, não o universo Enterprise. Para
+estender: rode o `validate`, veja o que ele recusa, acrescente uma regra, rode de novo.
 
-A lista de regras do script cobre um dump de free mode, não o universo Enterprise. Para estender:
-rode o `validate`, veja o que ele recusa, acrescente uma regra, rode de novo.
+Como o dump já sai limpo, os plugins nascem sem `ws`/`wss` e sem `persistent_refresh_token`: o
+`corrigir-protocolos.sh` não é necessário aqui.
 
-O custo é que **os tokens se perdem**: o decK não os exporta, e todos os clientes precisam pedir
-tokens novos. Dá para reimportá-los pela Admin API (`POST /oauth2_tokens`, a partir de um dump com
-`--with-id`, para que credenciais e services mantenham os ids), mas são milhões de chamadas, uma
-por token. Com o volume de produção, o caminho deste roteiro preserva os tokens sem movê-los.
+### Carga dos tokens
+
+```sh
+./copiar-tokens.sh
+```
+
+```pre
+1. inserindo os tokens que faltam no destino
+inseridos: 5000003
+2. apagando do destino os tokens que nao existem mais na origem
+apagados: 0
+tokens no destino: 5000003
+```
+
+O script **sincroniza** os dois bancos, e pode rodar quantas vezes for preciso antes da virada:
+insere no destino os tokens que faltam e apaga os que não existem mais na origem. Linhas já
+vencidas na origem (`ttl` no passado) ficam de fora, porque o Kong não as enxerga. Cada um dos
+dois passos roda numa transação.
+
+As conexões vêm das variáveis `PSQL_ORIGEM` e `PSQL_DESTINO`, cada uma com o comando `psql`
+completo; os padrões apontam para os dois databases deste compose. Em produção, com os bancos em
+instâncias diferentes:
+
+```sh
+PSQL_ORIGEM="psql postgres://kong@banco-atual/kong" \
+PSQL_DESTINO="psql postgres://kong@banco-novo/kong" ./copiar-tokens.sh
+```
+
+O script só lê da origem.
+
+### Sincronização final: o intervalo deixa de custar tokens
+
+No caminho principal, tudo o que acontece no 3.4 depois da cópia se perde: tokens emitidos nesse
+intervalo somem, e tokens revogados voltam a valer. Aqui, basta rodar o script de novo
+imediatamente antes de virar o tráfego. Emita um token no 3.4 e revogue outro, como na
+[etapa 3](#etapa-3-cópia-do-banco), e sincronize:
+
+```sh
+./copiar-tokens.sh
+# inseridos: 1
+# apagados: 1
+```
+
+**Depois da sincronização final, limpe o cache de cada nó do APIP.** O plugin `oauth2` guarda
+em cache os tokens já consultados, inclusive os que não encontrou, e uma alteração feita por SQL
+não avisa o gateway. Sem a limpeza, o token revogado continuaria valendo e o novo continuaria
+recusado até o nó reiniciar. A Admin API limpa o cache de um nó; com vários nós, chame cada um
+(ou reinicie os nós, que também limpa):
+
+```sh
+curl -s -o /dev/null -w "%{http_code}\n" -X DELETE localhost:9001/cache   # 204
+```
+
+Agora o green se comporta como o blue, inclusive no intervalo:
+
+```sh
+rm -f token-pw-green.json
+./validar-oauth.sh green sincronizado
+```
+
+O `rm` descarta o par renovado num teste anterior no green: a sincronização apaga tudo o que o
+green emitiu, porque não existe na origem. Pelo mesmo motivo, **nunca rode o `copiar-tokens.sh`
+depois da virada**: ele apagaria os tokens emitidos pelo APIP.
+
+Com a sincronização final, o que ainda se perde é só o que o 3.4 emitir entre o fim do script e
+a troca do tráfego. Com 5 milhões de tokens, o script leva XX neste laboratório.
+
+### O banco ficou idêntico?
+
+Compare o banco com um criado do zero pelo APIP, agora em tudo o que o schema tem: tabelas,
+colunas (com tipo, default e nulidade), índices, constraints, triggers, funções e o registro de
+migrations.
+
+```sh
+docker compose exec -T kong-db createdb -U kong kong_limpo
+docker compose run --rm -e KONG_PG_DATABASE=kong_limpo apip-cli kong migrations bootstrap
+./comparar-schema.sh kong_novo kong_limpo
+```
+
+```pre
+XX
+```
+
+Nenhuma diferença. Os dois bancos só diferem nos dados.
+
+### Os dois caminhos lado a lado
+
+| | Reaproveitar o banco | Banco limpo + tokens por SQL |
+| --- | --- | --- |
+| Schema final | misto: 56 tabelas e 5 colunas Enterprise, uma coluna com tipo errado | idêntico ao de um OSS novo |
+| Etapa intermediária com o EE 3.9 | sim | não |
+| Configuração | vem junto com o banco | restaurada pelo decK, com o dump limpo |
+| Ajuste dos protocolos `ws`/`wss` | `corrigir-protocolos.sh` depois da migração | já sai limpo do dump |
+| Tokens | ficam na tabela, sem cópia | copiados por SQL (XX para 5 milhões) |
+| Intervalo entre cópia e virada | tokens emitidos se perdem, revogados voltam a valer | fechado pela sincronização final |
+| Passo que exige cuidado | nenhum além do teste | limpar o cache do APIP depois da sincronização final |
 
 ## A mesma coisa em Kubernetes
 
@@ -522,5 +663,5 @@ sem shell, e o Ingress Controller disputa o banco com o decK.
 
 ```sh
 docker compose --profile green down -v
-rm -f kong.yaml kong-oss.yaml token-*.json
+rm -f kong.yaml kong-oss.yaml kong-ids.yaml kong-oss-ids.yaml token-*.json
 ```
