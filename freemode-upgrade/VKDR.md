@@ -1,16 +1,22 @@
-# Free mode → VeeCode APIP: reaproveitando o database (VKDR) <!-- omit in toc -->
+# Free mode → VeeCode APIP em Kubernetes (VKDR) <!-- omit in toc -->
 
 Variante do [README.md](README.md) deste diretório, trocando o `docker compose` por um cluster
 Kubernetes local gerenciado pela CLI do [vkdr](https://github.com/veecode-platform/vkdr).
 
-Aqui o roteiro **começa no fim**: parte do `kong-oss.yaml` já limpo, produzido na etapa 5 do
+Aqui o roteiro **começa no fim**: parte do `kong-oss.yaml` já limpo, produzido na etapa 6 do
 roteiro do compose, e cobre apenas o destino — Kong em modo standard com a imagem distroless do
 APIP, e a restauração da configuração via decK contra a Admin API.
 
 Vale a mesma observação de enquadramento do outro roteiro: sair do free mode é ao mesmo tempo um
-**upgrade de release** (3.9 → 3.10+) e um **downgrade de schema** (Enterprise → OSS). O que se faz
-aqui é a resposta limpa às duas direções: um banco novo, criado pelo próprio APIP, e a
-configuração reaplicada por cima.
+**upgrade de release** (até o 3.9, que é o core do APIP) e um **downgrade de schema** (Enterprise
+→ OSS). Aqui as duas direções se resolvem com um banco novo, criado pelo próprio APIP, e a
+configuração reaplicada por cima. O custo é que os tokens OAuth emitidos pelo Enterprise ficam
+para trás; o roteiro principal, no [README.md](README.md), é o que os preserva.
+
+Este roteiro foi executado com o APIP `3.10.0-veecode.10-distroless` e com o conjunto de dados da
+versão anterior do roteiro principal. Os comandos e saídas da verificação já seguem o conjunto de
+dados atual (uma rota `/cep` protegida por `oauth2`), conferido no docker compose, mas não
+reexecutados no k3d.
 
 - [Pré-requisitos](#pré-requisitos)
 - [Etapa 1: cluster e Kong standard](#etapa-1-cluster-e-kong-standard)
@@ -25,7 +31,7 @@ configuração reaplicada por cima.
 - Docker Desktop (OSX/Windows) ou Docker CE (Linux)
 - `vkdr` **2.0.30 ou superior** (a opção `--distroless` é recente)
 - [decK](https://docs.konghq.com/deck/) (testado com a v1.62)
-- O arquivo `kong-oss.yaml`, gerado na etapa 5 do [README.md](README.md)
+- O arquivo `kong-oss.yaml`, gerado na etapa 6 do [README.md](README.md)
 
 Este exemplo assume que nomes `*.localhost` resolvem para 127.0.0.1.
 
@@ -109,7 +115,7 @@ deck gateway sync     kong-oss-tagged.yaml --kong-addr http://manager.localhost:
 
 ```pre
 Summary:
-  Created: 10
+  Created: 6
   Updated: 0
   Deleted: 0
 ```
@@ -131,7 +137,7 @@ deleting service vkdr.kong-kong-admin.8001
 deleting upstream kong-kong-manager.vkdr.8002.svc
 deleting upstream kong-kong-admin.vkdr.8001.svc
 Summary:
-  Created: 10
+  Created: 6
   Updated: 0
   Deleted: 8
 ```
@@ -148,25 +154,23 @@ Isso vale para qualquer cluster em que o KIC e o decK convivam, não só para es
 
 ## Verificação
 
-Configuração no ar, com o `key-auth` sendo aplicado:
+Configuração no ar, com o `oauth2` sendo aplicado:
 
 ```sh
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8000/cep/20020080/json   # 401
-curl -s -H "apikey: segredo123" http://localhost:8000/cep/20020080/json | jq -r .logradouro
-# Avenida Marechal Câmara
 ```
 
-A rota OAuth também, com um token novo. No cluster, o HTTPS do proxy fica em `localhost:8001`:
+E um token novo, emitido e aceito. No cluster, o HTTPS do proxy fica em `localhost:8001`:
 
 ```sh
-curl -sk https://localhost:8001/cep-oauth/oauth2/token -d grant_type=client_credentials \
+curl -sk https://localhost:8001/cep/oauth2/token -d grant_type=client_credentials \
   -d client_id=cliente123 -d client_secret=segredo456 | tee token.json
 curl -s -H "Authorization: Bearer $(jq -r .access_token token.json)" \
-  http://localhost:8000/cep-oauth/20020080/json | jq -r .logradouro
+  http://localhost:8000/cep/20020080/json   # {"message":"ok"}
 ```
 
-Token novo, porque os emitidos pelo Enterprise não vêm no `kong-oss.yaml` — é o caminho B. Para
-preservá-los, veja o caminho C no [README.md](README.md).
+Token novo, porque os emitidos pelo Enterprise não vêm no `kong-oss.yaml`. Para preservá-los, veja
+o roteiro principal no [README.md](README.md), que migra o próprio banco.
 
 Admin API intacta, ou seja, o KIC não foi atropelado:
 
@@ -188,7 +192,7 @@ kubectl -n vkdr exec vkdr-pg-cluster-1 -- \
 # 0
 ```
 
-**35 tabelas e zero subsistemas `enterprise*`** — o mesmo resultado do caminho B do roteiro com
+**35 tabelas e zero subsistemas `enterprise*`** — o mesmo resultado da recriação via decK do roteiro com
 docker compose, e nenhuma tabela fantasma. O banco nasceu no APIP e nunca viu o schema Enterprise.
 
 ## Limpeza
