@@ -563,11 +563,19 @@ Como o dump já sai limpo, os plugins nascem sem `ws`/`wss` e sem `persistent_re
 
 ```pre
 1. inserindo os tokens que faltam no destino
-inseridos: 5000003
+inseridos: 4998661
 2. apagando do destino os tokens que nao existem mais na origem
-apagados: 0
-tokens no destino: 5000003
+apagados: 1453
+tokens no destino: 4997208
 ```
+
+Com 5 milhões de tokens (2,3 GB), a carga inicial levou **6 min 27 s** neste laboratório, com os
+dois databases no mesmo Postgres local. Entre instâncias diferentes, conte também com a rede.
+
+Os números não fecham com os 5 milhões gerados, e é esperado. O passo 1 deixa de fora as linhas
+que já venceram na origem. O passo 2 apaga as que venceram enquanto o passo 1 rodava: os tokens
+sintéticos têm `created_at` espalhado pelos últimos 14 dias, então alguns atingem o `ttl` a cada
+minuto. Em produção acontece o mesmo.
 
 O script **sincroniza** os dois bancos, e pode rodar quantas vezes for preciso antes da virada:
 insere no destino os tokens que faltam e apaga os que não existem mais na origem. Linhas já
@@ -594,9 +602,19 @@ imediatamente antes de virar o tráfego. Emita um token no 3.4 e revogue outro, 
 
 ```sh
 ./copiar-tokens.sh
-# inseridos: 1
-# apagados: 1
 ```
+
+```pre
+1. inserindo os tokens que faltam no destino
+inseridos: 3
+2. apagando do destino os tokens que nao existem mais na origem
+apagados: 229
+tokens no destino: 4996974
+```
+
+Entre os inseridos está o token emitido no intervalo; entre os apagados, o revogado, os que
+venceram desde a carga inicial e os que o green emitiu nos testes. A sincronização final levou
+**54 s**: os 5 milhões de linhas passam de novo pelo script, mas quase nada é gravado.
 
 **Depois da sincronização final, limpe o cache de cada nó do APIP.** O plugin `oauth2` guarda
 em cache os tokens já consultados, inclusive os que não encontrou, e uma alteração feita por SQL
@@ -619,8 +637,8 @@ O `rm` descarta o par renovado num teste anterior no green: a sincronização ap
 green emitiu, porque não existe na origem. Pelo mesmo motivo, **nunca rode o `copiar-tokens.sh`
 depois da virada**: ele apagaria os tokens emitidos pelo APIP.
 
-Com a sincronização final, o que ainda se perde é só o que o 3.4 emitir entre o fim do script e
-a troca do tráfego. Com 5 milhões de tokens, o script leva XX neste laboratório.
+Com a sincronização final, o que ainda se perde é só o que o 3.4 emitir ou revogar durante a
+execução final do script e até a troca do tráfego: cerca de um minuto, neste laboratório.
 
 ### O banco ficou idêntico?
 
@@ -635,10 +653,18 @@ docker compose run --rm -e KONG_PG_DATABASE=kong_limpo apip-cli kong migrations 
 ```
 
 ```pre
-XX
+tabelas        0
+colunas        0
+indices        0
+constraints    0
+triggers       0
+funcoes        0
+migrations     0
+nenhuma diferenca
 ```
 
-Nenhuma diferença. Os dois bancos só diferem nos dados.
+Nenhuma diferença: os dois bancos só diferem nos dados. Como controle, o mesmo script contra o
+banco original do 3.4 aponta 54 tabelas, 372 colunas e 30 subsistemas de migrations diferentes.
 
 ### Os dois caminhos lado a lado
 
@@ -648,7 +674,7 @@ Nenhuma diferença. Os dois bancos só diferem nos dados.
 | Etapa intermediária com o EE 3.9 | sim | não |
 | Configuração | vem junto com o banco | restaurada pelo decK, com o dump limpo |
 | Ajuste dos protocolos `ws`/`wss` | `corrigir-protocolos.sh` depois da migração | já sai limpo do dump |
-| Tokens | ficam na tabela, sem cópia | copiados por SQL (XX para 5 milhões) |
+| Tokens | ficam na tabela, sem cópia | copiados por SQL (6 min 27 s para 5 milhões) |
 | Intervalo entre cópia e virada | tokens emitidos se perdem, revogados voltam a valer | fechado pela sincronização final |
 | Passo que exige cuidado | nenhum além do teste | limpar o cache do APIP depois da sincronização final |
 
